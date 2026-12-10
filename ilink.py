@@ -47,6 +47,7 @@ from datetime import datetime
 import functools
 import inspect
 import io
+import ipaddress
 import json
 import os
 import random
@@ -56,6 +57,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:
@@ -64,6 +66,66 @@ except ImportError:  # Windows has no fcntl: the ledger lock degrades
     fcntl = None  # to a no-op there (single-process use is unaffected).
 
 BASE_URL = "https://ilinkai.weixin.qq.com"
+ALLOWED_WECHAT_HOST_SUFFIXES = (
+    ".weixin.qq.com",
+    ".wx.qq.com",
+    ".qpic.cn",
+)
+
+
+def _validate_wechat_url(url: str) -> str:
+    """Enforce HTTPS + Tencent/WeChat domain allowlist on dynamic URLs.
+
+    Server-supplied media URLs (`full_url`, `upload_full_url`) and login
+    redirects are passed directly to urllib; validating scheme, host, and
+    redirect hops prevents SSRF (including non-HTTPS/file:// schemes and
+    internal IP literals). Set ILINK_EXTRA_ALLOWED_HOSTS (comma-separated)
+    if an enterprise deployment ever needs an additional trusted host."""
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("empty url")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme.lower() != "https":
+        raise ValueError(f"blocked non-https url scheme: {parsed.scheme!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("blocked url with embedded credentials")
+    host = (parsed.hostname or "").rstrip(".").lower()
+    if not host or host == "localhost":
+        raise ValueError(f"blocked invalid url host: {host!r}")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise ValueError(f"blocked ip-literal url host: {host!r}")
+    extra_raw = os.environ.get("ILINK_EXTRA_ALLOWED_HOSTS", "")
+    extra = [h.strip().lower().lstrip(".")
+             for h in extra_raw.split(",") if h.strip()]
+    allowed = any(
+        host == s.lstrip(".") or host.endswith(s)
+        for s in ALLOWED_WECHAT_HOST_SUFFIXES
+    ) or any(host == e or host.endswith("." + e) for e in extra)
+    if not allowed:
+        raise ValueError(f"blocked untrusted url host: {host!r}")
+    return url
+
+
+class _SafeWeChatRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validate every HTTP redirect target against the HTTPS + WeChat allowlist."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_wechat_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+_SAFE_OPENER = urllib.request.build_opener(_SafeWeChatRedirectHandler)
+
+
+def _safe_urlopen(req, timeout=60):
+    """Validate target URL and any redirect hops before opening."""
+    url = req.full_url if isinstance(req, urllib.request.Request) else str(req)
+    _validate_wechat_url(url)
+    return _SAFE_OPENER.open(req, timeout=timeout)
 # Data directory (session token, contacts cache, downloaded media).
 # Override with the ILINK_DATA_DIR environment variable. Everything in here is
 # PRIVATE (the session file is a login credential) — never commit it.
@@ -129,11 +191,12 @@ def _http_get_range(url, start=0, timeout=60):
     """GET url, optionally resuming from byte offset `start`.
     Returns (status, data, total_len_or_None, complete_bool). IncompleteRead 被内部消化为 complete=False。"""
     from http.client import IncompleteRead
+    _validate_wechat_url(url)
     req_headers = {"User-Agent": "Mozilla/5.0"}
     if start:
         req_headers["Range"] = f"bytes={start}-"
     req = urllib.request.Request(url, headers=req_headers)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _safe_urlopen(req, timeout=timeout) as r:
         status = r.status
         total = None
         cr = r.headers.get("Content-Range")  # e.g. "bytes 100-99183/99184"
@@ -181,7 +244,11 @@ def download_media_item(item: dict, item_type: int):
     full_url = media.get("full_url")
     eqp = media.get("encrypt_query_param")
     if full_url:
-        url = full_url
+        try:
+            url = _validate_wechat_url(full_url)
+        except ValueError as e:
+            print(f"MEDIA_ERROR:blocked url:{e}", file=sys.stderr, flush=True)
+            return None
     elif eqp:
         from urllib.parse import quote
         url = f"{CDN_BASE_URL}/download?encrypted_query_param={quote(eqp, safe='')}"
@@ -231,9 +298,12 @@ def download_media_item(item: dict, item_type: int):
     plaintext = _aes_ecb_decrypt(ciphertext, aes_key)
     ext = {2: "jpg", 3: "silk", 4: "bin", 5: "mp4"}.get(item_type, "bin")
     if item_type == 4:
-        fname = sub.get("file_name") or ""
+        fname = os.path.basename((sub.get("file_name") or "").replace("\\", "/"))
         if "." in fname:
-            ext = fname.rsplit(".", 1)[-1][:8]
+            raw_ext = fname.rsplit(".", 1)[-1]
+            clean_ext = re.sub(r"[^a-zA-Z0-9]", "", raw_ext)[:8].lower()
+            if clean_ext:
+                ext = clean_ext
     os.makedirs(MEDIA_DIR, exist_ok=True)
     path = os.path.join(MEDIA_DIR, f"{int(time.time())}_{random.randint(0, 0xFFFFFF):06x}.{ext}")
     with open(path, "wb") as f:
@@ -1618,8 +1688,12 @@ def _print_qrcode(data):
         with open(path, "wb") as f:
             f.write(base64.b64decode(b64))
         print(f"QR_IMAGE:{path}")
-    elif img.startswith("http"):
-        print(f"QR_URL:{img}")
+    elif img.startswith("https://"):
+        try:
+            _validate_wechat_url(img)
+            print(f"QR_URL:{img}")
+        except ValueError as e:
+            print(f"QR_URL_BLOCKED:{e}", file=sys.stderr, flush=True)
     print(f"QR_CODE:{qrcode}")
     return qrcode
 
@@ -1637,15 +1711,21 @@ def _save_login_session(st):
 
 
 def _follow_login_redirect(redirect):
-    """Follow one server-driven login redirect. Returns the parsed JSON
-    dict, or {} when the follow fails or yields nothing parseable.
-    Absolute URLs go direct; relative paths go through api()."""
+    """Follow one server-driven login redirect (HTTPS + WeChat allowlist only).
+    Returns the parsed JSON dict, or {} when blocked/failed or unparseable.
+    Absolute URLs are validated; relative paths go through api()."""
+    if not isinstance(redirect, str) or not redirect.strip():
+        return {}
     try:
-        if redirect.startswith("http"):
+        if "://" in redirect:
+            _validate_wechat_url(redirect)
             req = urllib.request.Request(redirect, method="GET")
-            with urllib.request.urlopen(req, timeout=35) as resp:
+            with _safe_urlopen(req, timeout=35) as resp:
                 return json.loads(resp.read().decode())
-        return api("GET", redirect, timeout=35)
+        rel = redirect.lstrip("/")
+        if ".." in rel or "\\" in rel:
+            return {}
+        return api("GET", rel, timeout=35)
     except Exception:
         return {}
 
@@ -1672,9 +1752,15 @@ def cmd_login(qrcode, wait_secs=300):
     verify_code = None
     while time.time() < deadline:
         try:
-            url = f"ilink/bot/get_qrcode_status?qrcode={qrcode}"
+            url = (
+                "ilink/bot/get_qrcode_status?qrcode="
+                f"{urllib.parse.quote(str(qrcode), safe='')}"
+            )
             if verify_code:
-                url += f"&verify_code={verify_code}"
+                url += (
+                    "&verify_code="
+                    f"{urllib.parse.quote(str(verify_code), safe='')}"
+                )
             st = api("GET", url, timeout=35)
         except Exception as e:
             print(f"STATUS_ERROR:{e}", flush=True)
@@ -2758,14 +2844,15 @@ def _upload_media(to_user_id, data, media_type, token):
     full_url = r.get("upload_full_url")
     if not upload_param and not full_url:
         raise RuntimeError(f"getuploadurl no upload_param: {str(r)[:200]}")
-    # Prefer a server-provided full upload URL when present; fall back
-    # to the constructed CDN URL otherwise.
+    # Prefer a server-provided full upload URL when present (validated against
+    # HTTPS + Tencent/WeChat domain allowlist); fall back to constructed CDN URL.
     url = full_url or (
         f"{CDN_BASE_URL}/upload?encrypted_query_param="
         f"{quote(upload_param, safe='')}&filekey={filekey}")
+    _validate_wechat_url(url)
     req = urllib.request.Request(url, data=ciphertext, method="POST",
                                  headers={"Content-Type": "application/octet-stream"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with _safe_urlopen(req, timeout=120) as resp:
         download_param = resp.headers.get("x-encrypted-param")
     if not download_param:
         raise RuntimeError("CDN upload: no x-encrypted-param header")

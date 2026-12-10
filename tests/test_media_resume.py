@@ -137,10 +137,13 @@ class MediaDownloadTest(unittest.TestCase):
 
     def setUp(self):
         # download_media_item sleeps between retries (2s, 4s, ...); skip
-        # the waiting in tests.
+        # the waiting in tests, and allow the local 127.0.0.1 mock CDN URL.
         patcher = mock.patch.object(ilink.time, "sleep", lambda *_a: None)
         patcher.start()
         self.addCleanup(patcher.stop)
+        url_patcher = mock.patch.object(ilink, "_validate_wechat_url", lambda u: u)
+        url_patcher.start()
+        self.addCleanup(url_patcher.stop)
 
     def _item(self, url):
         return {"image_item": {"media": {"aes_key": self.aes_key_b64,
