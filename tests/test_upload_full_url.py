@@ -24,7 +24,7 @@ os.environ["ILINK_HOOK_STATE_DIR"] = tempfile.mkdtemp(prefix="ilink-test-state-"
 import ilink  # noqa: E402
 
 CAPTURED = {"url": None, "upload_response": {"upload_param": "P"}}
-REAL_URL_OPEN = urllib.request.urlopen
+REAL_SAFE_OPEN = ilink._safe_urlopen
 
 
 class FakeResp:
@@ -39,6 +39,7 @@ class FakeResp:
 
 
 def fake_urlopen(req, timeout=None):
+    ilink._validate_wechat_url(req.full_url)
     CAPTURED["url"] = req.full_url
     return FakeResp({"x-encrypted-param": "DLPARAM"})
 
@@ -54,19 +55,19 @@ class UploadFullUrlTest(unittest.TestCase):
     def setUp(self):
         ilink.BRIDGE = DATA_DIR
         ilink.api = fake_api
-        urllib.request.urlopen = fake_urlopen
+        ilink._safe_urlopen = fake_urlopen
         CAPTURED["url"] = None
         CAPTURED["upload_response"] = {"upload_param": "P"}
 
     def tearDown(self):
-        urllib.request.urlopen = REAL_URL_OPEN
+        ilink._safe_urlopen = REAL_SAFE_OPEN
 
     def test_full_url_preferred(self):
         CAPTURED["upload_response"] = {
             "upload_param": "P",
-            "upload_full_url": "https://cdn.example/full?x=1"}
+            "upload_full_url": "https://novac2c.cdn.weixin.qq.com/full?x=1"}
         up = ilink._upload_media("u1", b"hello", 4, "tok")
-        self.assertEqual(CAPTURED["url"], "https://cdn.example/full?x=1")
+        self.assertEqual(CAPTURED["url"], "https://novac2c.cdn.weixin.qq.com/full?x=1")
         self.assertEqual(up["media"]["encrypt_query_param"], "DLPARAM")
 
     def test_constructed_url_fallback(self):
@@ -78,9 +79,15 @@ class UploadFullUrlTest(unittest.TestCase):
 
     def test_full_url_without_param(self):
         CAPTURED["upload_response"] = {
-            "upload_full_url": "https://cdn.example/only-full"}
+            "upload_full_url": "https://novac2c.cdn.weixin.qq.com/only-full"}
         ilink._upload_media("u1", b"hello", 4, "tok")
-        self.assertEqual(CAPTURED["url"], "https://cdn.example/only-full")
+        self.assertEqual(CAPTURED["url"], "https://novac2c.cdn.weixin.qq.com/only-full")
+
+    def test_untrusted_full_url_blocked(self):
+        CAPTURED["upload_response"] = {
+            "upload_full_url": "https://evil.example/steal"}
+        with self.assertRaises(ValueError):
+            ilink._upload_media("u1", b"hello", 4, "tok")
 
     def test_neither_raises(self):
         CAPTURED["upload_response"] = {}
