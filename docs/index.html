@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WeChat Bridge for Muse — your AI assistant, inside WeChat</title>
+<meta name="description" content="Bring Muse, Meta's personal AI assistant, into WeChat over Tencent's official iLink protocol. One QR scan, replies in seconds, proactive notifications.">
+<style>
+:root{--green:#07c160;--ink:#111;--muted:#555;--bg:#f7f7f5;--card:#fff}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--ink);line-height:1.6}
+.wrap{max-width:880px;margin:0 auto;padding:48px 20px 64px}
+.badge{display:inline-block;background:var(--green);color:#fff;font-weight:700;font-size:13px;padding:4px 12px;border-radius:999px}
+h1{font-size:42px;line-height:1.15;margin:18px 0 12px}
+.lede{font-size:19px;color:var(--muted);margin:0 0 28px}
+.cta{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:36px}
+.btn{background:var(--ink);color:#fff;text-decoration:none;font-weight:700;padding:13px 22px;border-radius:12px}
+.btn.alt{background:var(--card);color:var(--ink);border:2px solid var(--ink)}
+.card{background:var(--card);border-radius:16px;padding:24px;margin-bottom:20px;box-shadow:0 1px 4px rgba(0,0,0,.06)}
+.card h2{margin:0 0 12px;font-size:22px}
+code.install{display:block;background:#111;color:#b4f224;padding:16px;border-radius:12px;font-size:15px;overflow-x:auto;white-space:pre-wrap;word-break:break-word}
+.shots{display:flex;gap:16px;flex-wrap:wrap}
+.shots figure{flex:1 1 260px;margin:0}
+.shots img{width:100%;border-radius:14px;border:1px solid #e5e5e0}
+.shots figcaption{color:var(--muted);font-size:14px;margin-top:8px}
+ul{margin:0;padding-left:20px}li{margin:6px 0}
+.sample{background:#e9e9e6;border-radius:14px;padding:18px}
+.bubble{max-width:78%;padding:10px 14px;border-radius:14px;margin:8px 0;font-size:15px}
+.me{background:var(--green);color:#fff;margin-left:auto;border-bottom-right-radius:4px}
+.bot{background:#fff;border-bottom-left-radius:4px}
+.push{color:var(--muted);font-size:13px;text-align:center;margin:12px 0 4px}
+footer{color:var(--muted);font-size:14px;margin-top:36px}
+a{color:#0a7d46}
+</style>
+</head>
+<body>
+<div class="wrap">
+<span class="badge">Merry Shipmas · Open Build</span>
+<h1>Your AI assistant,<br>inside WeChat.</h1>
+<p class="lede">WeChat is where 1.4 billion people actually talk — but personal AI assistants live in separate apps you have to remember to open. <strong>WeChat Bridge</strong> connects Muse (Meta's personal AI assistant) to WeChat over Tencent's official iLink / ClawBot protocol. No reverse engineering, no account hacks. One QR-code authorization and your assistant replies in WeChat within seconds — and can proactively push deliveries, reminders and server alerts, so you get a dual channel: app + WeChat.</p>
+<div class="cta">
+<a class="btn" href="https://github.com/gfydfhcf/wechat-ilink-muse-bridge">View the open-source repo</a>
+<a class="btn alt" href="#install">Try it in one sentence</a>
+</div>
+
+<div class="card">
+<h2>Real usage, daily in production</h2>
+<div class="shots">
+<figure><img src="demo-chat-1.jpg" alt="Real WeChat chat with Muse: daily conversation and video sending"><figcaption>Everyday chat + video sending (sensitive details redacted)</figcaption></figure>
+<figure><img src="demo-chat-2.jpg" alt="Real WeChat chat with Muse: proactive class push and daily digest"><figcaption>Proactive pushes: class reminders and a daily digest</figcaption></figure>
+</div>
+</div>
+
+<div class="card">
+<h2>What a conversation feels like</h2>
+<div class="sample">
+<div class="bubble me">Remind me what I have tomorrow morning?</div>
+<div class="bubble bot">You have a 9:00 class, then a dentist appointment at 11:30. Want me to wake you at 7:45?</div>
+<div class="bubble me">Yes please. And send me that photo from yesterday.</div>
+<div class="bubble bot">[photo] Here it is. Alarm set for 7:45 ✅</div>
+<p class="push">— later, proactively —</p>
+<div class="bubble bot">📦 Your package was delivered to the front desk.</div>
+</div>
+</div>
+
+<div class="card" id="install">
+<h2>Install: one sentence</h2>
+<p>Tell your Muse:</p>
+<code class="install">Use wechat-ilink-muse-bridge to connect WeChat to you: https://github.com/gfydfhcf/wechat-ilink-muse-bridge</code>
+<p>It deploys everything itself by following the repo's agent contract — you only pick up your phone once, for the QR scan. Python 3.10+, MIT license.</p>
+</div>
+
+<div class="card">
+<h2>Built for trust, not just demos</h2>
+<ul>
+<li><strong>Official protocol, QR login</strong> — Tencent's iLink channel, no personal-account hacks</li>
+<li><strong>Seconds-level replies</strong> — real-time long polling with a typing indicator</li>
+<li><strong>Rich media both ways</strong> — images, files, video, voice in; proactive pushes out</li>
+<li><strong>No spam, no silence</strong> — rapid-fire message merging, inbound dedupe, no blind retry on ambiguous sends, idempotency keys</li>
+<li><strong>Owner allowlist</strong> — approval queue for new senders, approvals only from the main chat</li>
+<li><strong>Self-checking</strong> — <code>ilink.py health</code> (now with <code>--json</code> for monitoring), watchdog, closed-loop alerting</li>
+<li><strong>378 test functions</strong>, CI, bilingual docs (EN / 中文)</li>
+</ul>
+</div>
+
+<div class="card">
+<h2>Ship log — this week (Dec 12–19)</h2>
+<p><strong>Starting point, disclosed:</strong> the core bridge was built in November 2026 and has run in production daily since.</p>
+<ul>
+<li><strong>New:</strong> this public demo page — zero-login, one-click try-it path for judges and new users</li>
+<li><strong>New:</strong> <code>ilink.py health --json</code> — machine-readable health verdict (verdict / exit code / checks / warnings / problems) for monitoring and alerting, same 0/1/2 exit codes, credentials still redacted; covered by new unit tests</li>
+<li><strong>Learned:</strong> shipping the protocol client was the easy part; trust is the product. Most of the work went into failure behavior — dedupe, no-double-send, alerting that doesn't cry wolf — because an assistant that spams or goes silent inside your main chat app gets uninstalled fast.</li>
+</ul>
+</div>
+
+<footer>
+Open source (MIT): <a href="https://github.com/gfydfhcf/wechat-ilink-muse-bridge">github.com/gfydfhcf/wechat-ilink-muse-bridge</a> ·
+Built for Merry Shipmas 2026, Open Build track.
+</footer>
+</div>
+</body>
+</html>

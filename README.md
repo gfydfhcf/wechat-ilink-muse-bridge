@@ -334,3 +334,25 @@ python3 ilink.py smoke-test [--no-send]                # 端到端冒烟自检
 ## License
 
 MIT
+
+## How it uses Archil
+
+Built for the Archil Holiday Hackathon: the bridge gets a durable vault on
+[Archil](https://archil.com). Media downloads, logs and state backups that
+used to live only on the host's local disk sync to an Archil disk
+(`wechat-bridge-vault`, aws-us-east-1), so the bridge survives host loss.
+
+`archil_vault_demo.py` is the integration: it creates/reuses the disk via
+the Archil Python SDK, writes a redacted bridge manifest with
+`put_object`, then verifies it from an Archil sandbox with `disk.exec`
+(`ls` + `cat`). No secrets or message contents in the payload.
+
+Run it:
+
+```bash
+pip install archil
+ARCHIL_API_KEY=... python3 archil_vault_demo.py
+```
+
+Starting point disclosure: the bridge core was built in November 2026;
+the Archil vault integration was built during the hackathon.

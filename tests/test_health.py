@@ -231,5 +231,49 @@ class HealthTest(unittest.TestCase):
         self.assertIn("not parseable", out)
 
 
+class HealthJsonTest(unittest.TestCase):
+    """health --json: one machine-readable object, same exit codes."""
+
+    def setUp(self):
+        ilink.BRIDGE = DATA_DIR
+        ilink.SESSION_FILE = os.path.join(DATA_DIR, "session.json")
+        ilink.CONTACTS_FILE = os.path.join(DATA_DIR, "contacts.json")
+        ilink.SEEN_FILE = os.path.join(DATA_DIR, "seen_ids.json")
+        for name in ("session.json", "contacts.json", "seen_ids.json"):
+            try:
+                os.remove(os.path.join(DATA_DIR, name))
+            except FileNotFoundError:
+                pass
+        for name in ("ilink-pending.json", "ilink-processing.json",
+                     "shared-context.md"):
+            try:
+                os.remove(os.path.join(STATE_DIR, name))
+            except FileNotFoundError:
+                pass
+
+    def run_health_json(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = ilink.cmd_health(offline=True, as_json=True)
+        return code, json.loads(buf.getvalue())
+
+    def test_no_session_json_is_bad(self):
+        code, payload = self.run_health_json()
+        self.assertEqual(code, 2)
+        self.assertEqual(payload["verdict"], "BAD")
+        self.assertEqual(payload["exit_code"], 2)
+        self.assertTrue(payload["problems"])
+        self.assertTrue(payload["offline"])
+
+    def test_fresh_session_json_is_ok(self):
+        write_session(bot_token="tok", login_at=int(time.time()))
+        code, payload = self.run_health_json()
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["verdict"], "OK")
+        self.assertEqual(payload["warnings"], [])
+        self.assertEqual(payload["problems"], [])
+        self.assertTrue(any(c.startswith("auth:") for c in payload["checks"]))
+
+
 if __name__ == "__main__":
     unittest.main()

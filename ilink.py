@@ -17,7 +17,7 @@ Usage:
   ilink.py send-voice <to> <ctx> <path> <playtime_ms>   # voice msg (SILK@24k; NOTE: channel silently drops outbound voice)
   ilink.py proactive-image <to> <path>    # proactive image via cached ctx
   ilink.py proactive-file <to> <path>     # proactive file via cached ctx
-  ilink.py health [--offline]  # self-check: auth, queue, last poll (exit 0 ok / 1 warn / 2 bad)
+  ilink.py health [--offline] [--json]  # self-check: auth, queue, last poll (exit 0 ok / 1 warn / 2 bad)
   ilink.py smoke-test [--no-send] [--to <owner>]  # end-to-end chain check: login probe, receive readiness, real text+image to owner, ledger (exit 0 ok / 1 fail)
   ilink.py watchdog [--max-age-mins N]  # dead-man's switch: hook heartbeat freshness (exit 0 fresh/recovered/disabled, 1 stale)
   ilink.py rotate-chatlog  # archive past-month chatlog.md lines into chatlog-YYYY-MM.md (exit 0)
@@ -3084,9 +3084,11 @@ def _shared_context_snapshot_status(state_dir, now):
     return (line, None)
 
 
-def cmd_health(offline=False):
+def cmd_health(offline=False, as_json=False):
     """Self-check: auth, live token probe, message queue, last poll error.
-    Exit code 0 = healthy, 1 = warnings, 2 = broken."""
+    Exit code 0 = healthy, 1 = warnings, 2 = broken.
+    as_json prints one machine-readable object (verdict, exit_code,
+    checks, warnings, problems) for monitoring; same exit codes."""
     now = int(time.time())
     lines, warnings, problems = [], [], []
     s = load_session()
@@ -3212,16 +3214,24 @@ def cmd_health(offline=False):
     for p in problems:
         lines.append(f"BAD: {p}")
     if problems:
-        lines.append("verdict: BAD")
-        print("\n".join(lines))
-        return 2
-    if warnings:
-        lines.append("verdict: WARNINGS")
-        print("\n".join(lines))
-        return 1
-    lines.append("verdict: OK")
+        verdict, code = "BAD", 2
+    elif warnings:
+        verdict, code = "WARNINGS", 1
+    else:
+        verdict, code = "OK", 0
+    if as_json:
+        print(json.dumps({
+            "verdict": verdict,
+            "exit_code": code,
+            "offline": bool(offline),
+            "checks": lines,
+            "warnings": warnings,
+            "problems": problems,
+        }, ensure_ascii=False))
+        return code
+    lines.append(f"verdict: {verdict}")
     print("\n".join(lines))
-    return 0
+    return code
 
 
 # 1x1 transparent PNG (base64) for the smoke-test media leg: a real
@@ -3787,7 +3797,7 @@ def main(argv):
     if cmd == "commit":
         return cmd_commit()
     if cmd == "health":
-        return cmd_health(offline="--offline" in argv)
+        return cmd_health(offline="--offline" in argv, as_json="--json" in argv)
     if cmd == "smoke-test":
         no_send = "--no-send" in argv
         to = None
