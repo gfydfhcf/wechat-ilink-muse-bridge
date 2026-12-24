@@ -1711,13 +1711,18 @@ UPDATE_MANIFEST_FILE = os.path.join(BRIDGE, "update_manifest.json")
 UPDATE_BACKUP_KEEP = 10  # .bak-* files kept per target; older pruned
 
 
-def _release_sha256(head, filename):
+_RELEASE_UNSET = object()
+
+
+def _release_sha256(head, filename, release=_RELEASE_UNSET):
     """Return the <filename> sha256 published in the release notes
     for <head>, or None when the notes carry none. Same parsing as
     _release_ilink_sha256 (case-insensitive label, last match wins),
     reused so hook scripts and AGENTS.md get the same hash check as
-    ilink.py (review 2026-12-15, H-13)."""
-    rel = _github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
+    ilink.py (review 2026-12-15, H-13). When <release> is provided
+    (including None), use it directly instead of re-fetching."""
+    rel = (_github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
+           if release is _RELEASE_UNSET else release)
     body = (rel or {}).get("body") or ""
     found = re.findall(re.escape(filename) + r"\s+sha256:\s*([0-9a-fA-F]{64})",
                        body, re.IGNORECASE)
@@ -1726,7 +1731,7 @@ def _release_sha256(head, filename):
     return None
 
 
-def _release_ilink_sha256(head):
+def _release_ilink_sha256(head, release=_RELEASE_UNSET):
     """Return the ilink.py sha256 published in the release notes for
     <head>, or None when the notes carry none. The notes are the only
     channel: the compare API lists changed files but no hashes. A
@@ -1735,7 +1740,7 @@ def _release_ilink_sha256(head):
     the LAST one wins — the release-notes template puts the current
     version's hash last, so an older hash quoted earlier in a
     changelog must not shadow it."""
-    return _release_sha256(head, "ilink.py")
+    return _release_sha256(head, "ilink.py", release=release)
 HOOK_SCRIPT_FILES = ("ilink-watch.sh", "ilink-warm-wait.sh",
                      "ilink-dispatch.sh", "ilink-keeper.sh",
                      "ilink-pending-watchdog.sh")
@@ -1743,10 +1748,13 @@ HOOK_SCRIPT_FILES = ("ilink-watch.sh", "ilink-warm-wait.sh",
 # 30 minutes means ~360 missed runs — a near-zero false-positive
 # signal, checked by a 15-minute cron.
 WATCHDOG_MAX_AGE_MINS = 30
-# Typing-ticket warmup: cached tickets live 9 minutes (540s). A warmup
-# run refreshes a ticket only once it is older than 7 minutes, so a
-# 5-minute cron never double-refreshes inside the TTL.
-WARM_TYPING_MIN_AGE_SECS = 420
+# Typing-ticket warmup: cached tickets live 9 minutes (540s), and the
+# 2-minute dispatcher with a 300s interval runs warm-typing every 6
+# minutes (360s). Refreshing once a ticket is older than 2.5 minutes
+# (150s) guarantees 150 + 360 = 510s < 540s, closing the 3-minute
+# expiry blind spot while still skipping redundant back-to-back calls
+# within 2.5 minutes.
+WARM_TYPING_MIN_AGE_SECS = 150
 # Hybrid poll daemon (`ilink.py daemon`): the daemon owns long-polling
 # and landing batches; the hook keeps wake/alert/self-check. The daemon
 # writes its own heartbeat (mtime) and a status JSON into the hook
@@ -1764,6 +1772,9 @@ DAEMON_LOCK_WEDGED_SECS = 120  # hook: driver lock held this long with no
 DAEMON_STATUS_MAX_AGE_SECS = 120  # hook: daemon status older than this
 # is stale/unknown, never acted on (fix4 M-17)
 DAEMON_PENDING_WAIT_SECS = 2  # poll pause while a batch sits unclaimed
+STALE_PROCESSING_SECS = 600  # recycle ilink-processing.json after 10 min without completion
+STALE_PROCESSING_TOUCH_GRACE_SECS = 60  # never recycle a processing file touched within 60s
+DAEMON_STUCK_RECYCLED_NAME = "ilink-stuck-recycled"  # marker for hook to record stuck_since
 DAEMON_TOKEN_EXPIRED_SLEEP_SECS = 60  # wait between rounds when logged out
 DAEMON_TOKEN_STALE_SLEEP_SECS = 10  # wait between rounds inside the -14 backoff window
 DAEMON_POLL_ERROR_BACKOFF_MAX_SECS = 30
@@ -2061,7 +2072,8 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
         # not bumped to the tag refuses to install.
         print("UPDATE_FAILED:verify:version_mismatch")
         return 1
-    published_hash = _release_ilink_sha256(head)
+    release_meta = _github_get_json(f"{UPDATE_RELEASE_URL}/{head}")
+    published_hash = _release_ilink_sha256(head, release=release_meta)
     if not published_hash:
         # Mandatory since round 3: a release that does not publish a
         # hash refuses to install. Our release process always prints
@@ -2166,7 +2178,7 @@ def cmd_update_to(tag, hook_dir=None, script_path=None):
     for kind, target, content in plan:
         if kind in HOOK_SCRIPT_FILES or kind == "AGENTS.md.new":
             label = kind if kind in HOOK_SCRIPT_FILES else "AGENTS.md"
-            expected = _release_sha256(head, label)
+            expected = _release_sha256(head, label, release=release_meta)
             if expected is None:
                 print(f"WARNING: no {label} sha256 published in the "
                       "release notes; installing unverified against "
@@ -4439,6 +4451,8 @@ def _resolve_send_intent(key, to=None, kind=None, text_hash=None):
     now = int(time.time())
     with _send_ledger_lock():
         book = _load_send_ledger()
+        if os.path.exists(LEDGER_CORRUPT_STATE_FILE):
+            _clear_ledger_corrupt()
         ent = book.get(key)
         if ent is not None and not isinstance(ent, dict):
             _audit_send("ledger", "", None, "ledger_entry_malformed",
@@ -4530,7 +4544,10 @@ def _mark_send_ledger_sent(key, client_id, to=None, kind=None,
     (usually) save it."""
     now = int(time.time())
     with _send_ledger_lock():
-        book = _prune_send_ledger(_load_send_ledger(), now,
+        raw_book = _load_send_ledger()
+        if os.path.exists(LEDGER_CORRUPT_STATE_FILE):
+            _clear_ledger_corrupt()
+        book = _prune_send_ledger(raw_book, now,
                                   keep_unconfirmed=True)
         ent = book.get(key)
         entry = {"client_id": client_id, "at": now,
@@ -4956,13 +4973,15 @@ def cmd_warm_typing():
 
     A cached typing_ticket lives 9 minutes (540s). When it expires, the
     next inbound message pays one extra getconfig round trip (~0.5s)
-    before "typing..." can light. This command refreshes each owner's
-    ticket once it is older than WARM_TYPING_MIN_AGE_SECS (7 min), so a
-    5-minute cron keeps tickets fresh without double-refreshing inside
-    the TTL. No indicator is shown — only the cache is refreshed.
-    Owners without a context_token are skipped; one owner's failure
-    never blocks the rest. Prints WARM_TYPING_OK:<refreshed> (0 when
-    everything was already fresh)."""
+    before "typing..." can light. The 2-minute dispatcher with a 300s
+    interval runs warm-typing every 6 minutes (360s), so refreshing
+    each owner's ticket once it is older than WARM_TYPING_MIN_AGE_SECS
+    (2.5 min / 150s) keeps 150 + 360 = 510s < 540s — eliminating the
+    3-minute expiry gap while still skipping redundant back-to-back
+    calls within 2.5 min. No indicator is shown — only the cache is
+    refreshed. Owners without a context_token are skipped; one owner's
+    failure never blocks the rest. Prints WARM_TYPING_OK:<refreshed>
+    (0 when everything was already fresh)."""
     s = load_session()
     token = s.get("bot_token")
     if not token:
@@ -5242,6 +5261,73 @@ def _daemon_queue_count(state_dir):
         return 0
 
 
+def _daemon_recycle_stale_processing(state_dir, now=None):
+    """Hybrid-mode crash recovery for ilink-processing.json.
+
+    While the daemon holds the driver lock, ilink-watch.sh refuses to
+    recycle a stale processing file (fix4 H-08) so it cannot race
+    daemon batch landing. The daemon owns the lock, so it performs the
+    same recycle check here: require ctime > STALE_PROCESSING_SECS (10m)
+    and mtime >= STALE_PROCESSING_TOUCH_GRACE_SECS (60s, live worker
+    touch guard), and never overwrite a non-empty pending queue. Writes
+    DAEMON_STUCK_RECYCLED_NAME so the hook (sole writer of
+    alert-state.json) can record stuck_since and emit stuck_alert."""
+    proc = os.path.join(state_dir, "ilink-processing.json")
+    pending = os.path.join(state_dir, "ilink-pending.json")
+    if not os.path.exists(proc):
+        return False
+    if _daemon_queue_count(state_dir) > 0:
+        return False
+    try:
+        st = os.stat(proc)
+    except OSError:
+        return False
+    now_s = time.time() if now is None else float(now)
+    if (now_s - st.st_ctime) <= STALE_PROCESSING_SECS:
+        return False
+    if (now_s - st.st_mtime) < STALE_PROCESSING_TOUCH_GRACE_SECS:
+        return False
+    if not os.path.exists(pending):
+        try:
+            os.link(proc, pending)
+        except (FileExistsError, FileNotFoundError):
+            return False
+        except OSError:
+            if os.path.exists(pending):
+                return False
+            try:
+                os.replace(proc, pending)
+            except OSError:
+                return False
+        else:
+            try:
+                os.unlink(proc)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                try:
+                    os.unlink(pending)
+                except OSError:
+                    pass
+                return False
+    else:
+        if _daemon_queue_count(state_dir) > 0:
+            return False
+        try:
+            os.replace(proc, pending)
+        except OSError:
+            return False
+    _daemon_log(state_dir, "recovered stale processing file to pending")
+    try:
+        _atomic_write(
+            os.path.join(state_dir, DAEMON_STUCK_RECYCLED_NAME),
+            lambda f: f.write(str(max(1, int(now_s) - STALE_PROCESSING_SECS))),
+        )
+    except OSError:
+        pass
+    return True
+
+
 def _daemon_commit_pending_age(state_dir):
     """Age in seconds of the staged commit payload, or None when there
     is no staging file (or its mtime is unreadable)."""
@@ -5517,6 +5603,8 @@ def cmd_daemon(state_dir=None, once=False, lock_timeout=120):
                 break
             _daemon_touch_heartbeat(state_dir)
             pending_n = _daemon_queue_count(state_dir)
+            if pending_n == 0 and _daemon_recycle_stale_processing(state_dir):
+                pending_n = _daemon_queue_count(state_dir)
             if pending_n > 0:
                 # A failed commit from the previous round leaves its
                 # payload staged while the batch sits unclaimed; the

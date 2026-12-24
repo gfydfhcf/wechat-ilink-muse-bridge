@@ -352,12 +352,12 @@ def handle_burst(msgs, echo=False, llm=False):
         if not (echo or llm):
             continue
         ctx = items[-1]["context_token"]  # always reply with the latest ctx
-        if llm:
-            reply = llm_reply(user, " ".join(texts))
-        else:
-            reply = "收到：" + " ".join(texts)
-        _typing(user, "start")  # show "typing..." while the reply goes out
+        _typing(user, "start")  # show "typing..." while generating and sending the reply
         try:
+            if llm:
+                reply = llm_reply(user, " ".join(texts))
+            else:
+                reply = "收到：" + " ".join(texts)
             # The reply is keyed by this user's first message of the
             # burst, so a re-delivery after a skipped commit reuses the
             # ledger intent instead of sending twice. A nonzero exit

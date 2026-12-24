@@ -128,6 +128,7 @@ COMMIT_PENDING=$STATE_DIR/ilink-commit-pending.json
 RESCAN=$BRIDGE/rescan_notified
 POLLLOG=$BRIDGE/poll.log
 ALERT=$BRIDGE/alert-state.json
+LEDGER_CORRUPT=$BRIDGE/ledger_corrupt.json
 DRY=${HATCH_HOOK_DRY_RUN:-0}
 
 now() { date '+%Y-%m-%d %H:%M:%S'; }
@@ -226,6 +227,19 @@ warm_alive() {
   case "$hb" in ''|*[!0-9]*) return 1 ;; esac
   case "$until_n" in ''|*[!0-9]*) return 1 ;; esac
   [ $((now2 - hb)) -le 45 ] && [ "$until_n" -gt "$now2" ]
+}
+
+# 冷启动突发去重：worker 认领 processing 后在回复生成期间会周期性 touch 续租；
+# mtime < 90s 说明已有活跃 worker 正在处理，新的 pending 留给它在发送前复查或
+# 进入 warm 后接手，不再重复 wake 第二个 worker。超过 90s（例如已崩溃）返回假，
+# 不影响后续 wake 或崩溃回收。
+proc_active() {
+  [ -s "$PROC" ] || return 1
+  local now2 pm
+  now2=$(date +%s)
+  pm=$(stat -c %Y "$PROC" 2>/dev/null || echo 0)
+  case "$pm" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$pm" -gt 0 ] && [ $((now2 - pm)) -lt 90 ]
 }
 
 # Hybrid 告警同步：daemon 活着时，拉消息和 token/轮询状态都在 daemon
@@ -352,6 +366,30 @@ daemon_alert_sync() {
         silent "owner config error, repeat alert throttled"
       fi
       ;;
+    seen_corrupt)
+      # seen_ids.json 损坏：poll 已 fail-closed，游标未推进，立即告警，
+      # 之后每小时复报；恢复后在 ok 分支报平安（kind=seen_corrupt）。
+      seen_since=$(astate seen_corrupt_since)
+      seen_last=$(astate seen_corrupt_last)
+      if [ "$seen_since" -eq 0 ]; then
+        aset seen_corrupt_since "$NOW"
+        aset seen_corrupt_last "$NOW"
+        if [ "$DRY" != "1" ]; then
+          wake "seen_corrupt_failing" "{\"minutes\":0}"
+        else
+          silent "dry-run: would wake seen_corrupt_failing"
+        fi
+      elif [ $((NOW - seen_last)) -ge 3600 ]; then
+        aset seen_corrupt_last "$NOW"
+        if [ "$DRY" != "1" ]; then
+          wake "seen_corrupt_failing" "{\"minutes\":$(( (NOW - seen_since) / 60 ))}"
+        else
+          silent "dry-run: would repeat seen_corrupt_failing alert"
+        fi
+      else
+        silent "seen corrupt error, repeat alert throttled"
+      fi
+      ;;
     pending_corrupt)
       # Fix4 M-22: the daemon quarantined a damaged pending queue —
       # that batch is lost unless an operator recovers it (its cursor
@@ -423,6 +461,12 @@ daemon_alert_sync() {
         fi
         aset owner_since 0
         aset owner_last 0
+      elif [ "$(astate seen_corrupt_since)" -gt 0 ]; then
+        if [ "$(astate seen_corrupt_last)" -gt 0 ]; then
+          recovered="{\"kind\":\"seen_corrupt\",\"minutes\":$(( (NOW - $(astate seen_corrupt_since)) / 60 ))}"
+        fi
+        aset seen_corrupt_since 0
+        aset seen_corrupt_last 0
       fi
       if [ -n "$recovered" ]; then
         if [ "$DRY" != "1" ]; then
@@ -438,7 +482,7 @@ daemon_alert_sync() {
       # token_stale / waiting / starting / stopped：静默（-14 退避、
       # 队列等待中都不是告警；stopped 表示 daemon 已退出——锁空闲时
       # 本分支根本不会走到，走到这里说明锁还被占着，等下一轮）。
-      # commit_error / owner_config_error 有自己的分支，绝不进这里。
+      # commit_error / owner_config_error / seen_corrupt 有自己的分支，绝不进这里。
       silent "daemon status $poll_status"
       ;;
   esac
@@ -500,7 +544,21 @@ if [ -f "$PROC" ] && [ "${pending_msgs:-0}" -eq 0 ] && [ -n "$(find "$PROC" -cmi
       aset stuck_since $((NOW - 600))
     fi
   else
-    silent "stale processing file not recycled (driver lock held or touched recently)"
+    log "stale processing file not recycled (driver lock held or touched recently)"
+  fi
+fi
+
+# Hybrid 模式崩溃恢复交接：daemon 持有驱动锁期间负责回收陈旧 processing，
+# 并写下 ilink-stuck-recycled 时间戳，交由本脚本（alert-state.json 唯一写者）
+# 记入 stuck_since 以便在唤醒时带出 stuck_alert。
+if [ -f "$STATE_DIR/ilink-stuck-recycled" ]; then
+  recycled_since=$(cat "$STATE_DIR/ilink-stuck-recycled" 2>/dev/null || echo "")
+  case "$recycled_since" in ''|*[!0-9]*) recycled_since=$((NOW - 600)) ;; esac
+  if [ "$(astate stuck_since)" -eq 0 ]; then
+    aset stuck_since "$recycled_since"
+  fi
+  if [ "$DRY" != "1" ]; then
+    rm -f "$STATE_DIR/ilink-stuck-recycled"
   fi
 fi
 
@@ -529,6 +587,45 @@ elif [ "$(astate pending_corrupt_since)" -gt 0 ]; then
   aset pending_corrupt_last 0
 fi
 
+# 发送账本损坏告警闭环：ilink.py 在 send_ledger.json 不可解析时写下
+# ledger_corrupt.json，待账本重新正常加载后自动清除。首次发现立即告警，
+# 之后每小时复报（节流期间继续往下跑，不阻断正常消息拉取/唤醒）；文件
+# 清除且队列为空时补发 recovered（不抢占待处理用户消息）。
+if [ -f "$LEDGER_CORRUPT" ]; then
+  lc_since=$(astate ledger_corrupt_since)
+  lc_last=$(astate ledger_corrupt_last)
+  if [ "$lc_since" -eq 0 ]; then
+    aset ledger_corrupt_since "$NOW"
+    aset ledger_corrupt_last "$NOW"
+    if [ "$DRY" != "1" ]; then
+      wake "ledger_corrupt" "{}"
+    else
+      silent "dry-run: would wake ledger_corrupt"
+    fi
+  elif [ $((NOW - lc_last)) -ge 3600 ]; then
+    aset ledger_corrupt_last "$NOW"
+    if [ "$DRY" != "1" ]; then
+      wake "ledger_corrupt" "{\"repeat\":true,\"minutes\":$(( (NOW - lc_since) / 60 ))}"
+    else
+      silent "dry-run: would repeat ledger_corrupt alert"
+    fi
+  fi
+elif [ "$(astate ledger_corrupt_since)" -gt 0 ]; then
+  if [ ! -s "$PENDING" ] || [ "$(queue_count "$PENDING")" -eq 0 ]; then
+    lc_since=$(astate ledger_corrupt_since)
+    lc_last=$(astate ledger_corrupt_last)
+    aset ledger_corrupt_since 0
+    aset ledger_corrupt_last 0
+    if [ "$lc_last" -gt 0 ]; then
+      if [ "$DRY" != "1" ]; then
+        wake "recovered" "{\"kind\":\"ledger_corrupt\",\"minutes\":$(( (NOW - lc_since) / 60 ))}"
+      else
+        silent "dry-run: would wake recovered ledger_corrupt"
+      fi
+    fi
+  fi
+fi
+
 # 有未处理的消息（上一轮拉到、agent 还没吃完）：直接 wake，不再拉新的
 if [ -s "$PENDING" ]; then
   cnt=$(queue_count "$PENDING")
@@ -540,22 +637,26 @@ if [ -s "$PENDING" ]; then
     if [ -n "$owner" ] && [ "$sender" = "$owner" ]; then
       python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" typing "$sender" start >/dev/null 2>&1 || true
     fi
-    # 卡住告警：积压起点距今 >=10 分钟且距上次告警 >=1 小时，随 wake 带出
-    extra=""
-    stuck_since=$(astate stuck_since)
-    stuck_last=$(astate stuck_last)
-    if [ "$stuck_since" -gt 0 ] && [ $((NOW - stuck_since)) -ge 600 ] \
-       && [ $((NOW - stuck_last)) -ge 3600 ]; then
-      aset stuck_last "$NOW"
-      extra=",\"stuck_alert\":true,\"stuck_minutes\":$(( (NOW - stuck_since) / 60 ))"
-    fi
     if [ "$DRY" != "1" ]; then
       python3 "${ILINK_CLIENT:-$BRIDGE/ilink.py}" fetch-media >>"$POLLLOG" 2>&1 || log "fetch-media failed (see poll log)"
     fi
     if warm_alive; then
       log "warm worker on duty, $cnt pending left to it"
       silent "warm worker on duty"
+    elif proc_active; then
+      log "worker actively processing, $cnt pending left to it"
+      silent "worker actively processing"
     else
+      # 卡住告警：积压起点距今 >=10 分钟且距上次告警 >=1 小时，随 wake 带出
+      # 放在 else 分支内：warm_alive / proc_active 抑制唤醒时不消耗 1 小时节流窗口
+      extra=""
+      stuck_since=$(astate stuck_since)
+      stuck_last=$(astate stuck_last)
+      if [ "$stuck_since" -gt 0 ] && [ $((NOW - stuck_since)) -ge 600 ] \
+         && [ $((NOW - stuck_last)) -ge 3600 ]; then
+        aset stuck_last "$NOW"
+        extra=",\"stuck_alert\":true,\"stuck_minutes\":$(( (NOW - stuck_since) / 60 ))"
+      fi
       wake "pending_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$extra}"
     fi
   else
@@ -647,6 +748,28 @@ else
     else
       silent "owner config error, repeat alert throttled"
     fi
+  elif [[ "$out" == SEEN_CORRUPT* ]]; then
+    # seen_ids.json 损坏：poll 已 fail-closed，游标未推进，立即告警（每小时复报）。
+    seen_since=$(astate seen_corrupt_since)
+    seen_last=$(astate seen_corrupt_last)
+    if [ "$seen_since" -eq 0 ]; then
+      aset seen_corrupt_since "$NOW"
+      aset seen_corrupt_last "$NOW"
+      if [ "$DRY" != "1" ]; then
+        wake "seen_corrupt_failing" "{\"minutes\":0}"
+      else
+        silent "dry-run: would wake seen_corrupt_failing"
+      fi
+    elif [ $((NOW - seen_last)) -ge 3600 ]; then
+      aset seen_corrupt_last "$NOW"
+      if [ "$DRY" != "1" ]; then
+        wake "seen_corrupt_failing" "{\"minutes\":$(( (NOW - seen_since) / 60 ))}"
+      else
+        silent "dry-run: would repeat seen_corrupt_failing alert"
+      fi
+    else
+      silent "seen corrupt error, repeat alert throttled"
+    fi
   elif [[ "$out" == POLL_ERROR* ]] || ! printf '%s' "$out" | jq -e 'type == "object" and has("msgs")' >/dev/null 2>&1; then
     # POLL_ERROR，或 poll 进程硬崩溃（空输出/非法 JSON/缺 msgs 字段）。
     # 崩溃若不进本分支，会被误判成"没有新消息"、故障永远不告警。
@@ -699,6 +822,12 @@ else
       fi
       aset owner_since 0
       aset owner_last 0
+    elif [ "$(astate seen_corrupt_since)" -gt 0 ]; then
+      if [ "$(astate seen_corrupt_last)" -gt 0 ]; then
+        recovered="{\"kind\":\"seen_corrupt\",\"minutes\":$(( (NOW - $(astate seen_corrupt_since)) / 60 ))}"
+      fi
+      aset seen_corrupt_since 0
+      aset seen_corrupt_last 0
     fi
     cnt=$(printf '%s' "$out" | jq '[.msgs[]?] | length' 2>/dev/null || echo 0)
     commit_json=$(printf '%s' "$out" | jq -c '.commit // empty' 2>/dev/null || true)
@@ -758,6 +887,9 @@ else
           # 免得恢复通知被吞掉（双 worker 靠 mv 原子认领仲裁，不重复处理）
           log "warm worker on duty, batch left to it"
           silent "warm worker on duty"
+        elif [ -z "$recovered" ] && proc_active; then
+          log "worker actively processing, batch left to it"
+          silent "worker actively processing"
         else
           wake "new_wechat_messages" "{\"count\":$cnt,\"pending_file\":\"$PENDING\"$rec_extra}"
         fi
