@@ -5906,11 +5906,53 @@ def _looks_like_image(data):
     return any(data.startswith(m) for m in _IMAGE_MAGIC)
 
 
-def _upload_media(to_user_id, data, media_type, token):
+def _upload_attempts():
+    """Total getuploadurl+CDN attempts per media upload.
+
+    ILINK_UPLOAD_ATTEMPTS overrides the default of 3 (clamped to
+    1..5; an unparsable value falls back to the default). The CDN
+    intermittently answers HTTP 500 for uploads that succeed on a
+    later attempt, so one retry is often not enough; the cap keeps
+    a genuinely rejected upload from being hammered."""
+    try:
+        n = int(os.environ.get("ILINK_UPLOAD_ATTEMPTS", "3"))
+    except ValueError:
+        return 3
+    return max(1, min(5, n))
+
+
+def _upload_stage_error(stage, e):
+    """Re-raise an upload failure with its stage attached.
+
+    Media sending has two distinct failure points — the
+    getuploadurl grant and the CDN POST — and they need different
+    responses (a grant failure can be a stale context_token; a CDN
+    500 is server-side rejection, see issue #20). The bare
+    "HTTP Error 500" this used to surface cannot tell them apart,
+    so the stage (and the CDN's x-error-code header, when present)
+    is folded into the message while keeping the exception type."""
+    if isinstance(e, urllib.error.HTTPError):
+        xerr = None
+        try:
+            xerr = e.headers.get("x-error-code") if e.headers else None
+        except Exception:
+            xerr = None
+        detail = f"{stage} HTTP {e.code}"
+        if xerr:
+            detail += f" x-error-code={xerr}"
+        return urllib.error.HTTPError(e.url, e.code, detail, e.headers, None)
+    if isinstance(e, urllib.error.URLError):
+        return urllib.error.URLError(f"{stage}: {e.reason}")
+    return e
+
+
+def _upload_media(to_user_id, data, media_type, token, context_token=None):
     """把媒体字节加密上传到微信 CDN。返回构造消息 item 所需的字段 dict。
     协议要点（实测）：getuploadurl 的 aeskey 传 hex 字符串；消息里
     CDNMedia.aes_key 用 base64(hex 字符串)；CDN 上传响应头 x-encrypted-param
-    即下载参数。"""
+    即下载参数。getuploadurl 与 sendmessage 一样带每聊天的
+    context_token：不带时 grant 可能以 errcode -14 / ret -2 失败
+    而文字通道正常（社区实测）；调用方没传时从 contacts 缓存兜底。"""
     import hashlib
     from urllib.parse import quote
     key = os.urandom(16)
@@ -5931,13 +5973,24 @@ def _upload_media(to_user_id, data, media_type, token):
         "no_need_thumb": True,
         "base_info": {"channel_version": CHANNEL_VERSION},
     }
-    # M-35: one retry with backoff on transient upload failures
-    # (timeout / connection error / 5xx). The key, filekey and
+    if not context_token:
+        try:
+            context_token = (load_contacts().get(to_user_id) or {}).get(
+                "context_token")
+        except Exception:
+            context_token = None
+    if context_token:
+        body["context_token"] = context_token
+    # M-35: retry with backoff on transient upload failures
+    # (timeout / connection error / 5xx), ILINK_UPLOAD_ATTEMPTS
+    # attempts in total (default 3). The key, filekey and
     # ciphertext are computed once above and reused, so a retry
     # re-uploads the same bytes instead of minting a new orphan
     # upload. Permanent failures raise at once.
+    attempts = _upload_attempts()
     last_err = None
-    for attempt in range(2):
+    for attempt in range(attempts):
+        stage = "getuploadurl"
         try:
             r = api("POST", "ilink/bot/getuploadurl", body, token=token, timeout=20)
             upload_param = r.get("upload_param")
@@ -5960,6 +6013,7 @@ def _upload_media(to_user_id, data, media_type, token):
             url = full_url or (
                 f"{CDN_BASE_URL}/upload?encrypted_query_param="
                 f"{quote(upload_param, safe='')}&filekey={filekey}")
+            stage = "cdn_upload"
             req = urllib.request.Request(url, data=ciphertext, method="POST",
                                          headers={"Content-Type": "application/octet-stream"})
             with urllib.request.urlopen(req, timeout=120) as resp:
@@ -5977,10 +6031,10 @@ def _upload_media(to_user_id, data, media_type, token):
         except RuntimeError:
             raise
         except Exception as e:
-            if not _is_transient_upload_error(e) or attempt == 1:
-                raise
+            if not _is_transient_upload_error(e) or attempt == attempts - 1:
+                raise _upload_stage_error(stage, e)
             last_err = e
-            time.sleep(2)
+            time.sleep(2 * (attempt + 1))
     raise last_err  # unreachable: the loop either returns or raises
 
 
@@ -6084,7 +6138,8 @@ def cmd_send_media(to_user_id, context_token, path, media_type, playtime_ms=0, k
     # redone. An upload failure returns at once (no retry of the
     # upload itself).
     try:
-        up = _upload_media(to_user_id, data, media_type, token)
+        up = _upload_media(to_user_id, data, media_type, token,
+                           context_token=context_token)
         item = _media_item(path, up, media_type, playtime_ms)
     except Exception as e:
         _audit_send("media", to_user_id, client_id, "exception",
@@ -6213,7 +6268,8 @@ def cmd_proactive_media(to_user_id, path, media_type, playtime_ms=0, key=None):
     # client_id and the already-uploaded item — the upload is not
     # redone.
     try:
-        up = _upload_media(to_user_id, data, media_type, token)
+        up = _upload_media(to_user_id, data, media_type, token,
+                           context_token=ctx)
         item = _media_item(path, up, media_type, playtime_ms)
     except Exception as e:
         _audit_send("media", to_user_id, client_id, "exception",
